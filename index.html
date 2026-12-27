@@ -1489,14 +1489,16 @@ body {
 
       <form id="login-form" novalidate>
         <div class="form-group">
-          <label for="login-email">Email</label>
+          <label for="login-email">Username</label>
           <input
             id="login-email"
             class="form-control"
-            type="email"
-            autocomplete="email"
+            type="text"
+            autocomplete="username"
+            autocapitalize="none"
+            spellcheck="false"
             required
-            placeholder="nama@smpypubandung.sch.id"
+            placeholder="Username (admin: email)"
           >
         </div>
 
@@ -1742,6 +1744,80 @@ const DEFAULT_SUBJECTS = [
     active: true
   }
 ];
+// Firebase Authentication mewajibkan format email, sehingga username guru
+// disimpan sebagai alamat internal. Admin tetap bisa login dengan emailnya.
+const DOMAIN_USERNAME = "akun.raporpts.local";
+const POLA_USERNAME = /^[a-z0-9](?:[a-z0-9_]|\.(?!\.)){1,28}[a-z0-9_]$/;
+function usernameKeEmail(input) {
+  const nilai = String(input || "").trim().toLowerCase();
+  return nilai.includes("@") ? nilai : `${nilai}@${DOMAIN_USERNAME}`;
+}
+function tampilanUsername(email) {
+  return String(email || "").replace(`@${DOMAIN_USERNAME}`, "");
+}
+
+function namaUsername(user) {
+  return user?.username || tampilanUsername(user?.email);
+}
+
+async function cariEmailLogin(input) {
+  const nama = String(input || "").trim().toLowerCase();
+  if (nama.includes("@") || !POLA_USERNAME.test(nama)) return usernameKeEmail(nama);
+  try {
+    const snap = await getDoc(doc(db, "login_names", nama));
+    // email kosong = username sudah tidak dipakai
+    if (snap.exists()) return snap.data().email || `nonaktif.${Date.now()}@${DOMAIN_USERNAME}`;
+  } catch (err) {
+    console.warn("Daftar username tidak dapat dibaca. Periksa Firestore Rules.", err);
+  }
+  return usernameKeEmail(nama);
+}
+
+function emailInternalBaru() {
+  return `u${Date.now()}${Math.random().toString(36).slice(2, 7)}@${DOMAIN_USERNAME}`;
+}
+
+async function usernameTerpakai(username, kecualiUid) {
+  const snap = await getDocs(collection(db, "users"));
+  return snap.docs.some((d) => d.id !== kecualiUid && namaUsername(d.data()) === username);
+}
+
+/** Pindahkan data guru ke akun login baru (dipakai saat reset password). */
+async function gantiAkunGuru(guru, data, password) {
+  const emailBaru = emailInternalBaru();
+  const { uid } = await createUserAccountWithoutLogout(emailBaru, password);
+  const [tugas, kelas] = await Promise.all([
+    getDocs(query(collection(db, "assignments"), where("teacherUid", "==", guru.id))),
+    getDocs(query(collection(db, "classes"), where("waliKelasUid", "==", guru.id)))
+  ]);
+  const { id, ...lama } = guru;
+  const batch = writeBatch(db);
+  batch.set(doc(db, "users", uid), { ...lama, ...data, uid, email: emailBaru, updatedAt: serverTimestamp() });
+  batch.delete(doc(db, "users", guru.id));
+  tugas.docs.forEach((d) => batch.update(d.ref, { teacherUid: uid, teacherNama: data.nama }));
+  kelas.docs.forEach((d) => batch.update(d.ref, { waliKelasUid: uid, waliKelasNama: data.nama, waliKelasNuptk: data.nuptk }));
+  batch.set(doc(db, "login_names", data.username), { email: emailBaru });
+  if (namaUsername(guru) !== data.username && POLA_USERNAME.test(namaUsername(guru))) {
+    batch.set(doc(db, "login_names", namaUsername(guru)), { email: "" });
+  }
+  await batch.commit();
+}
+
+async function hapusGuru(guru) {
+  const [tugas, kelas] = await Promise.all([
+    getDocs(query(collection(db, "assignments"), where("teacherUid", "==", guru.id))),
+    getDocs(query(collection(db, "classes"), where("waliKelasUid", "==", guru.id)))
+  ]);
+  const batch = writeBatch(db);
+  batch.delete(doc(db, "users", guru.id));
+  tugas.docs.forEach((d) => batch.delete(d.ref));
+  kelas.docs.forEach((d) => batch.update(d.ref, { waliKelasUid: null, waliKelasNama: "", waliKelasNuptk: "" }));
+  if (POLA_USERNAME.test(namaUsername(guru))) {
+    batch.set(doc(db, "login_names", namaUsername(guru)), { email: "" });
+  }
+  await batch.commit();
+}
+
 function makeTahunKey(tahunPelajaran) {
   return String(tahunPelajaran || "").trim().replace(/\//g, "-");
 }
@@ -1950,11 +2026,11 @@ function confirmDialog(title, message, confirmLabel = "Ya, Lanjutkan", danger = 
 function formatFirebaseError(err) {
   const code = err?.code || "";
   const map = {
-    "auth/invalid-email": "Format email tidak valid.",
-    "auth/invalid-credential": "Email atau password salah.",
+    "auth/invalid-email": "Format username tidak valid.",
+    "auth/invalid-credential": "Username atau password salah.",
     "auth/user-not-found": "Akun tidak ditemukan.",
     "auth/wrong-password": "Password salah.",
-    "auth/email-already-in-use": "Email sudah terdaftar pada akun lain.",
+    "auth/email-already-in-use": "Username sudah dipakai akun lain.",
     "auth/weak-password": "Password minimal 6 karakter.",
     "auth/too-many-requests": "Terlalu banyak percobaan. Coba beberapa saat lagi.",
     "permission-denied": "Akses ditolak oleh aturan keamanan Firestore."
@@ -1968,7 +2044,7 @@ function formatFirebaseError(err) {
  * pengaturan aplikasi (`settings/app`), dan status wali kelas.
  */
 async function loginWithEmail(email, password) {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
+  return signInWithEmailAndPassword(auth, await cariEmailLogin(email), password);
 }
 async function logout() {
   return signOut(auth);
@@ -2218,7 +2294,7 @@ async function renderAdminGuru(container, ctx) {
                   <th>No</th>
                   <th>Nama Guru</th>
                   <th>NUPTK</th>
-                  <th>Email</th>
+                  <th>Username</th>
                   <th>Wali Kelas</th>
                   <th>Status</th>
                   <th style="text-align:right;">Aksi</th>
@@ -2234,7 +2310,7 @@ async function renderAdminGuru(container, ctx) {
                         <td>${idx + 1}</td>
                         <td><strong>${escapeHtml(g.nama)}</strong></td>
                         <td>${escapeHtml(g.nuptk || "")}</td>
-                        <td>${escapeHtml(g.email)}</td>
+                        <td>${escapeHtml(namaUsername(g))}</td>
                         <td>${waliOf.length ? `<span class="badge badge-brand">${escapeHtml(waliOf.join(", "))}</span>` : `<span style="color:var(--text-muted);">-</span>`}</td>
                         <td>
                           ${g.active !== false
@@ -2247,6 +2323,7 @@ async function renderAdminGuru(container, ctx) {
                             <button type="button" class="btn ${g.active !== false ? "btn-danger" : "btn-success"} btn-sm" data-toggle="${escapeHtml(g.id)}">
                               ${g.active !== false ? "Nonaktifkan" : "Aktifkan"}
                             </button>
+                            <button type="button" class="btn btn-danger btn-sm" data-hapus="${escapeHtml(g.id)}">Hapus</button>
                           </div>
                         </td>
                       </tr>
@@ -2267,6 +2344,30 @@ async function renderAdminGuru(container, ctx) {
       btn.addEventListener("click", () => {
         const g = guruList.find((x) => x.id === btn.dataset.edit);
         if (g) openGuruModal(g, () => renderAdminGuru(container, ctx));
+      });
+    });
+
+    container.querySelectorAll("[data-hapus]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const g = guruList.find((x) => x.id === btn.dataset.hapus);
+        if (!g) return;
+        const ok = await confirmDialog(
+          "Hapus Guru",
+          `Hapus ${g.nama} secara permanen? Penugasan mapel dan status wali kelasnya ikut dilepas. Nilai yang sudah diinput tetap tersimpan.`,
+          "Hapus",
+          true
+        );
+        if (!ok) return;
+        showLoading("Menghapus guru...");
+        try {
+          await hapusGuru(g);
+          showToast("Guru berhasil dihapus.", "success");
+          await renderAdminGuru(container, ctx);
+        } catch (err) {
+          showToast(formatFirebaseError(err), "error");
+        } finally {
+          hideLoading();
+        }
       });
     });
 
@@ -2322,10 +2423,15 @@ function openGuruModal(guru, onDone) {
           <input id="guru-nuptk" class="form-control" type="text" value="${escapeHtml(guru?.nuptk || "")}" placeholder="Kosongkan jika belum ada">
         </div>
         <div class="form-group">
-          <label for="guru-email">Email Login</label>
-          <input id="guru-email" class="form-control" type="email" required value="${escapeHtml(guru?.email || "")}" ${isEdit ? "disabled" : ""} placeholder="nama@smpypubandung.sch.id">
-          ${isEdit ? `<div class="form-hint">Email login tidak diubah dari form ini.</div>` : ""}
+          <label for="guru-email">Username</label>
+          <input id="guru-email" class="form-control" type="text" autocapitalize="none" autocomplete="off" spellcheck="false" required value="${escapeHtml(isEdit ? namaUsername(guru) : "")}" placeholder="contoh: budi.santoso">
         </div>
+        ${isEdit ? `
+          <div class="form-group">
+            <label for="guru-password-baru">Password Baru (opsional)</label>
+            <input id="guru-password-baru" class="form-control" type="text" minlength="6" autocomplete="off" placeholder="Kosongkan jika tidak diganti">
+          </div>
+        ` : ""}
         ${!isEdit ? `
           <div class="form-group">
             <label for="guru-password">Password Awal</label>
@@ -2343,14 +2449,39 @@ function openGuruModal(guru, onDone) {
         e.preventDefault();
         const nama = el.querySelector("#guru-nama").value.trim();
         const nuptk = el.querySelector("#guru-nuptk").value.trim();
-        const email = el.querySelector("#guru-email").value.trim();
+        const username = el.querySelector("#guru-email").value.trim().toLowerCase();
+        if ((!isEdit || username !== namaUsername(guru)) && !POLA_USERNAME.test(username)) {
+          showToast("Username 3–30 karakter: huruf, angka, titik, atau garis bawah, tanpa spasi.", "warning");
+          return;
+        }
         if (!nama) {
           showToast("Nama guru wajib diisi.", "warning");
           return;
         }
         showLoading(isEdit ? "Menyimpan data guru..." : "Membuat akun guru...");
         try {
-          if (isEdit) {
+          if ((!isEdit || username !== namaUsername(guru)) && await usernameTerpakai(username, guru?.id)) {
+            showToast("Username sudah dipakai akun lain.", "warning");
+            return;
+          }
+          const passwordBaru = isEdit ? el.querySelector("#guru-password-baru").value : "";
+          if (passwordBaru && passwordBaru.length < 6) {
+            showToast("Password minimal 6 karakter.", "warning");
+            return;
+          }
+          if (isEdit && passwordBaru) {
+            await gantiAkunGuru(guru, { nama, nuptk, username }, passwordBaru);
+            showToast("Password berhasil diganti.", "success");
+          } else if (isEdit) {
+            if (username !== namaUsername(guru)) {
+              const batch = writeBatch(db);
+              batch.set(doc(db, "login_names", username), { email: guru.email });
+              if (POLA_USERNAME.test(namaUsername(guru))) {
+                batch.set(doc(db, "login_names", namaUsername(guru)), { email: "" });
+              }
+              batch.update(doc(db, "users", guru.id), { username });
+              await batch.commit();
+            }
             await updateDoc(doc(db, "users", guru.id), {
               nama,
               nuptk,
@@ -2379,17 +2510,20 @@ function openGuruModal(guru, onDone) {
               hideLoading();
               return;
             }
-            const { uid } = await createUserAccountWithoutLogout(email, password);
+            const emailAkun = emailInternalBaru();
+            const { uid } = await createUserAccountWithoutLogout(emailAkun, password);
             await setDoc(doc(db, "users", uid), {
               uid,
               nama,
               nuptk,
-              email,
+              username,
+              email: emailAkun,
               role: "guru",
               active: true,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp()
             });
+            await setDoc(doc(db, "login_names", username), { email: emailAkun });
             showToast("Akun guru berhasil dibuat tanpa logout admin.", "success");
           }
           closeModal();
